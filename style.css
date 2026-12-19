@@ -11,7 +11,7 @@ html, body { margin: 0; height: 100%; overflow: hidden; background: var(--bg); c
 #stage.can-grab { cursor: grab; }
 #stage.grabbing { cursor: grabbing; }
 
-.hud { position: fixed; left: 16px; top: 16px; max-width: min(440px, calc(100vw - 32px)); background: rgba(255, 255, 255, .86); backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px); border: 1px solid var(--line); border-radius: 16px; padding: 14px 16px; box-shadow: 0 6px 24px rgba(20, 20, 30, .06); z-index: 2; }
+.hud { position: fixed; left: 16px; top: 16px; max-width: min(440px, calc(100vw - 32px)); background: rgba(255, 255, 255, .62); pointer-events: none; border: 1px solid var(--line); border-radius: 16px; padding: 14px 16px; box-shadow: 0 6px 24px rgba(20, 20, 30, .06); z-index: 2; }
 .hud-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .wid { font: 700 13px var(--mono); background: var(--ink); color: #fff; padding: 4px 8px; border-radius: 8px; letter-spacing: .04em; }
 .conn { display: inline-flex; align-items: center; gap: 7px; font-size: 13px; font-weight: 600; }
@@ -21,6 +21,7 @@ html, body { margin: 0; height: 100%; overflow: hidden; background: var(--bg); c
 @keyframes pulse { 50% { opacity: .3; } }
 .edges { margin: 8px 0 0; font-size: 13px; color: var(--muted); }
 .edges[data-on="1"] { color: #0f84b8; font-weight: 600; }
+.hud .btn, .hud .help { pointer-events: auto; }
 .hud-actions { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 12px; }
 .btn { font: 600 13px var(--sans); padding: 8px 12px; border-radius: 10px; border: 1px solid var(--line); background: #fff; color: var(--ink); cursor: pointer; }
 .btn:hover { background: #f3f2ee; }

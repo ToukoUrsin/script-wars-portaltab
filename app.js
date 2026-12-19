@@ -218,6 +218,9 @@ function receiveBall(m) {
   const z = bounds.z || 1;
   ball = { id: m.ballId, handoffSeq: m.seq, handoffFrom: m.from, x: (m.sx - bounds.x) / z, y: (m.sy - bounds.y) / z, vx: m.vx / z, vy: m.vy / z, r: m.r / z, hue: m.hue, state: 'live', bornAt: performance.now(), trail: [] };
   if (typeof m.gravity === 'boolean') gravity = m.gravity;
+  // Keep the ball fully inside along the edge it came through (the shared segment may end near a corner).
+  if (m.side === 'left' || m.side === 'right') ball.y = clamp(ball.y, ball.r, H - ball.r);
+  else ball.x = clamp(ball.x, ball.r, W - ball.r);
   post({ type: 'ack', to: m.from, ballId: m.ballId, seq: m.seq });
   flashEdge(({ left: 'right', right: 'left', top: 'bottom', bottom: 'top' })[m.side]);
   sendBounds();
