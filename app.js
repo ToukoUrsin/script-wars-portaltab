@@ -18,9 +18,14 @@ document.documentElement.classList.add('js');
 
 // ---------- geometry ----------
 // Page zoom: screenX/outerWidth are in screen pixels, innerWidth in CSS pixels. z = screen px per CSS px.
+// outerWidth also contains window borders and a scrollbar-free frame, so the raw ratio is snapped to the
+// browser's own zoom steps; anything close to 1 counts as 100%.
+const ZOOM_STEPS = [0.25, 0.33, 0.5, 0.67, 0.75, 0.8, 0.9, 1, 1.1, 1.25, 1.5, 1.75, 2, 2.5, 3, 4, 5];
 function zoomFactor() {
-  const z = window.outerWidth && window.innerWidth ? window.outerWidth / window.innerWidth : 1;
-  return z > 0.25 && z < 5 && Math.abs(z - 1) > 0.02 ? z : 1;
+  const raw = window.outerWidth && window.innerWidth ? window.outerWidth / window.innerWidth : 1;
+  let best = 1;
+  for (const s of ZOOM_STEPS) if (Math.abs(raw - s) < Math.abs(raw - best)) best = s;
+  return Math.abs(raw - best) / best < 0.05 ? best : 1;
 }
 // The viewport (x, y, width, height) and the whole browser window frame (fx, fy, fw, fh), both in desktop screen pixels.
 function getWindowBounds() {
