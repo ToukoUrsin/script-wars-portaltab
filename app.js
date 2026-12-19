@@ -1,7 +1,7 @@
 // PortalTab — a ball that travels between browser windows (BroadcastChannel + requestAnimationFrame, vanilla JS)
 const CHANNEL = 'portaltab-sync';
 const HEARTBEAT_MS = 250;        // how often each window broadcasts its bounds
-const PEER_TIMEOUT_MS = 1500;    // no heartbeat for this long = the window is gone, its edge becomes a wall
+const PEER_TIMEOUT_MS = 1200;    // no heartbeat for this long = the window is gone (checked every 250 ms, so the wall is back within 1.5 s)
 const EDGE_SNAP = 60;            // px: how close two window edges must be to count as touching
 const MIN_OVERLAP = 40;          // px: shared edge length needed for a portal
 const ACK_TIMEOUT_MS = 700;      // a handoff not acknowledged by then comes back
@@ -25,14 +25,21 @@ function zoomFactor() {
   const raw = window.outerWidth && window.innerWidth ? window.outerWidth / window.innerWidth : 1;
   let best = 1;
   for (const s of ZOOM_STEPS) if (Math.abs(raw - s) < Math.abs(raw - best)) best = s;
-  return Math.abs(raw - best) / best < 0.05 ? best : 1;
+  if (Math.abs(raw - best) / best >= 0.05) return 1;
+  // Real page zoom scales the height too; DevTools docked at the side only widens the frame. So the frame must
+  // also be at least that much taller than the viewport, or this is not zoom.
+  if (best > 1 && window.outerHeight / window.innerHeight < best - 0.03) return 1;
+  return best;
 }
+const MAX_TOP_CHROME = 160;   // tabs + address bar + bookmarks bar; more than this means DevTools is docked at the bottom
+const TYPICAL_TOP_CHROME = 88;
 // The viewport (x, y, width, height) and the whole browser window frame (fx, fy, fw, fh), both in desktop screen pixels.
 function getWindowBounds() {
   const z = zoomFactor();
   const w = window.innerWidth * z, h = window.innerHeight * z;
-  const chromeX = Math.min(Math.max(0, (window.outerWidth - w) / 2), 16);            // side borders, if any
-  const chromeY = window.outerHeight ? Math.max(0, window.outerHeight - h - chromeX) : 0;  // tabs + address bar
+  const chromeX = Math.min(Math.max(0, (window.outerWidth - w) / 2), 8);             // side borders, if any (a docked DevTools panel is not a border)
+  let chromeY = window.outerHeight ? Math.max(0, window.outerHeight - h - chromeX) : 0;  // tabs + address bar
+  if (chromeY > MAX_TOP_CHROME) chromeY = TYPICAL_TOP_CHROME;   // the extra height is a bottom-docked DevTools panel, not top chrome
   return {
     id: myId, z,
     x: Math.round(window.screenX + chromeX), y: Math.round(window.screenY + chromeY), width: Math.round(w), height: Math.round(h),
@@ -117,8 +124,8 @@ if (channel) channel.onmessage = (ev) => {
       receiveBall(m);
       break;
     case 'cancel':
-      cancelled.add(m.ballId + ':' + m.seq);
-      if (ball && ball.id === m.ballId && ball.handoffSeq === m.seq) { ball = null; refreshHud(); }
+      cancelled.add(m.from + ':' + m.ballId + ':' + m.seq);
+      if (ball && ball.id === m.ballId && ball.handoffSeq === m.seq && ball.handoffFrom === m.from) { ball = null; refreshHud(); }
       break;
     case 'gravity':
       if (typeof m.on === 'boolean' && m.on !== gravity) { gravity = m.on; refreshHud(); }
@@ -200,8 +207,8 @@ function takeBack(msg) {
 }
 function receiveBall(m) {
   if (typeof m.sentAt === 'number' && Date.now() - m.sentAt > ACK_TIMEOUT_MS - 100) return;   // too late: the sender has taken it back
-  if (cancelled.has(m.ballId + ':' + m.seq)) return;
-  const key = m.ballId + ':' + m.seq;
+  if (cancelled.has(m.from + ':' + m.ballId + ':' + m.seq)) return;
+  const key = m.from + ':' + m.ballId + ':' + m.seq;   // seq counts per sender, so the sender is part of the key
   if (seenHandoffs.has(key)) return;           // duplicate message: ignore
   seenHandoffs.add(key);
   if (seenHandoffs.size > 200) seenHandoffs.delete(seenHandoffs.values().next().value);
@@ -209,7 +216,7 @@ function receiveBall(m) {
   bounds = getWindowBounds();
   // Shared screen space -> my viewport: subtracting MY top-left lines the ball up even if my window sits lower or higher.
   const z = bounds.z || 1;
-  ball = { id: m.ballId, handoffSeq: m.seq, x: (m.sx - bounds.x) / z, y: (m.sy - bounds.y) / z, vx: m.vx / z, vy: m.vy / z, r: m.r / z, hue: m.hue, state: 'live', bornAt: performance.now(), trail: [] };
+  ball = { id: m.ballId, handoffSeq: m.seq, handoffFrom: m.from, x: (m.sx - bounds.x) / z, y: (m.sy - bounds.y) / z, vx: m.vx / z, vy: m.vy / z, r: m.r / z, hue: m.hue, state: 'live', bornAt: performance.now(), trail: [] };
   if (typeof m.gravity === 'boolean') gravity = m.gravity;
   post({ type: 'ack', to: m.from, ballId: m.ballId, seq: m.seq });
   flashEdge(({ left: 'right', right: 'left', top: 'bottom', bottom: 'top' })[m.side]);
@@ -303,6 +310,7 @@ window.addEventListener('keydown', (e) => {
   if (e.target && e.target.tagName === 'BUTTON' && (e.key === ' ' || e.key === 'Enter')) return;
   const push = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] }[e.key];
   if (push && ball && ball.state === 'live') { e.preventDefault(); ball.vx += push[0] * 260; ball.vy += push[1] * 260; }
+  else if (e.ctrlKey || e.metaKey || e.altKey) return;           // leave Ctrl+R (reload) and other shortcuts alone
   else if (e.key === 'r' || e.key === 'R') spawnBall();
   else if (e.key === 'g' || e.key === 'G') toggleGravity();
 });
