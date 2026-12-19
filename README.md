@@ -27,7 +27,7 @@ Both windows must be visible (not minimised) so the browser keeps animating them
 
 ## Checkpoints and user stories
 **Checkpoint 1 — physics & peer discovery**
-- [x] Ball on an HTML5 canvas with delta-time motion (`dt` from `requestAnimationFrame`, capped at 1/30 s, sub-stepped for fast balls) that bounces off the viewport walls.
+- [x] Ball on an HTML5 canvas with delta-time motion (`dt` from `requestAnimationFrame`, capped at 0.1 s so a stalled tab does not teleport the ball, and split into sub-steps for fast balls) that bounces off the viewport walls.
 - [x] Click-and-flick: drag the ball and release; the launch velocity is measured from the last 90 ms of pointer movement (direction and speed are yours).
 - [x] Peer discovery over `BroadcastChannel('portaltab-sync')`: a `hello` on load, then each window broadcasts its bounds every 250 ms and at once when it moves or resizes. HUD shows this window's id and the connection status.
 
@@ -69,7 +69,7 @@ ball = { x: (m.sx - bounds.x) / z, y: (m.sy - bounds.y) / z, vx: m.vx / z, vy: m
 If B's viewport top is 50 px lower on the desktop, `bounds.y` is 50 larger, so the local y comes out 50 px smaller and the ball lines up on screen with where it left A. In the test, a ball leaving A at y = 300 arrived in B at y = 250 with `vx = 700, vy = 0` unchanged, and on the way back left B at y ≈ 256 and arrived in A at y ≈ 306.
 
 ### Q2. The exact frame the ball hits the portal edge. How do you avoid sending several handoffs and spawning duplicate balls?
-In `step` ([app.js](app.js#L249)), when the ball moves right (`vx > 0`) and its edge passes `W`, the code looks up a portal at the ball's centre y. No portal: it bounces. Portal: it keeps going, and on the frame its **centre** reaches `x >= W` it calls `handoff`. On that same frame `handoff` sets `ball.state = 'leaving'` before posting, and `step` returns early for any `leaving` ball, so no edge check (and so no second message) can run for it again. The leaving ball keeps sliding out of A, so for a moment it is drawn in both windows, which is the seamless part. It is deleted once it is fully outside **and** B has acknowledged it.
+In `step` ([app.js](app.js#L230)), when the ball moves right (`vx > 0`) and its edge passes `W`, the code looks up a portal at the ball's centre y. No portal: it bounces. Portal: it keeps going, and on the frame its **centre** reaches `x >= W` it calls `handoff`. On that same frame `handoff` sets `ball.state = 'leaving'` before posting, and `step` returns early for any `leaving` ball, so no edge check (and so no second message) can run for it again. The leaving ball keeps sliding out of A, so for a moment it is drawn in both windows, which is the seamless part. It is deleted once it is fully outside **and** B has acknowledged it.
 
 Duplicates are also stopped on the receiving side and when things go wrong:
 - Every handoff carries `ballId + seq`; `receiveBall` keeps a `seenHandoffs` set and ignores a key it has seen.
