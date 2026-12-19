@@ -448,7 +448,7 @@ let last = performance.now();
 let lastBeat = 0;
 let rafId = 0;
 function frame(t) {
-  const dt = Math.min((t - last) / 1000, 1 / 30);   // delta time, capped so a background tab does not teleport the ball
+  const dt = Math.min((t - last) / 1000, 0.1);      // delta time (capped at 0.1 s so a stalled tab does not teleport the ball; sub-steps keep it exact)
   last = t;
   const nb = getWindowBounds();
   const moved = nb.x !== bounds.x || nb.y !== bounds.y || nb.width !== bounds.width || nb.height !== bounds.height;
