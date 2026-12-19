@@ -17,11 +17,23 @@ const $ = (id) => document.getElementById(id);
 document.documentElement.classList.add('js');
 
 // ---------- geometry ----------
-// The viewport's top-left corner in desktop (screen) coordinates.
+// Page zoom: screenX/outerWidth are in screen pixels, innerWidth in CSS pixels. z = screen px per CSS px.
+function zoomFactor() {
+  const z = window.outerWidth && window.innerWidth ? window.outerWidth / window.innerWidth : 1;
+  return z > 0.25 && z < 5 && Math.abs(z - 1) > 0.02 ? z : 1;
+}
+// The viewport (x, y, width, height) and the whole browser window frame (fx, fy, fw, fh), both in desktop screen pixels.
 function getWindowBounds() {
-  const chromeX = Math.min(Math.max(0, (window.outerWidth - window.innerWidth) / 2), 16);   // side borders, if any
-  const chromeY = window.outerHeight ? Math.max(0, window.outerHeight - window.innerHeight - chromeX) : 0;  // tabs, address bar
-  return { id: myId, x: Math.round(window.screenX + chromeX), y: Math.round(window.screenY + chromeY), width: window.innerWidth, height: window.innerHeight, timestamp: Date.now() };
+  const z = zoomFactor();
+  const w = window.innerWidth * z, h = window.innerHeight * z;
+  const chromeX = Math.min(Math.max(0, (window.outerWidth - w) / 2), 16);            // side borders, if any
+  const chromeY = window.outerHeight ? Math.max(0, window.outerHeight - h - chromeX) : 0;  // tabs + address bar
+  return {
+    id: myId, z,
+    x: Math.round(window.screenX + chromeX), y: Math.round(window.screenY + chromeY), width: Math.round(w), height: Math.round(h),
+    fx: window.screenX, fy: window.screenY, fw: window.outerWidth || Math.round(w), fh: window.outerHeight || Math.round(h),
+    timestamp: Date.now(),
+  };
 }
 let bounds = getWindowBounds();
 let W = window.innerWidth, H = window.innerHeight, dpr = 1;
@@ -39,21 +51,26 @@ const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
 const peers = new Map();   // id -> { bounds, hasBall, lastSeen }
 const seenHandoffs = new Set();
 
-// Which of my edges touch another window, and which part of each edge is shared (local px).
+// Which of my edges touch another window, and which part of each edge is shared (in my local CSS px).
+// Touching is decided on the window FRAMES (outer edges), so stacked windows count as touching even though
+// the lower window's tab strip and address bar sit between the two viewports.
 function computePortals() {
   const me = bounds;
+  const z = me.z || 1;
   const list = [];
   for (const [pid, peer] of peers) {
     const p = peer.bounds;
-    const v0 = Math.max(me.y, p.y), v1 = Math.min(me.y + me.height, p.y + p.height);
-    const h0 = Math.max(me.x, p.x), h1 = Math.min(me.x + me.width, p.x + p.width);
+    const pf = { x: p.fx ?? p.x, y: p.fy ?? p.y, w: p.fw ?? p.width, h: p.fh ?? p.height };
+    const mf = { x: me.fx, y: me.fy, w: me.fw, h: me.fh };
+    const v0 = Math.max(me.y, p.y), v1 = Math.min(me.y + me.height, p.y + p.height);   // shared viewport rows
+    const h0 = Math.max(me.x, p.x), h1 = Math.min(me.x + me.width, p.x + p.width);     // shared viewport columns
     if (v1 - v0 >= MIN_OVERLAP) {
-      if (Math.abs(p.x - (me.x + me.width)) <= EDGE_SNAP) list.push({ side: 'right', peer: pid, from: v0 - me.y, to: v1 - me.y });
-      else if (Math.abs(p.x + p.width - me.x) <= EDGE_SNAP) list.push({ side: 'left', peer: pid, from: v0 - me.y, to: v1 - me.y });
+      if (Math.abs(pf.x - (mf.x + mf.w)) <= EDGE_SNAP) list.push({ side: 'right', peer: pid, from: (v0 - me.y) / z, to: (v1 - me.y) / z });
+      else if (Math.abs(pf.x + pf.w - mf.x) <= EDGE_SNAP) list.push({ side: 'left', peer: pid, from: (v0 - me.y) / z, to: (v1 - me.y) / z });
     }
     if (h1 - h0 >= MIN_OVERLAP) {
-      if (Math.abs(p.y - (me.y + me.height)) <= EDGE_SNAP) list.push({ side: 'bottom', peer: pid, from: h0 - me.x, to: h1 - me.x });
-      else if (Math.abs(p.y + p.height - me.y) <= EDGE_SNAP) list.push({ side: 'top', peer: pid, from: h0 - me.x, to: h1 - me.x });
+      if (Math.abs(pf.y - (mf.y + mf.h)) <= EDGE_SNAP) list.push({ side: 'bottom', peer: pid, from: (h0 - me.x) / z, to: (h1 - me.x) / z });
+      else if (Math.abs(pf.y + pf.h - mf.y) <= EDGE_SNAP) list.push({ side: 'top', peer: pid, from: (h0 - me.x) / z, to: (h1 - me.x) / z });
     }
   }
   return list;
@@ -147,7 +164,8 @@ function handoff(portal) {
   b.acked = false;
   b.sentAt = performance.now();
   b.leavingTo = portal.peer;
-  post({ type: 'handoff', to: portal.peer, ballId: b.id, seq: b.seq, sx: bounds.x + b.x, sy: bounds.y + b.y, vx: b.vx, vy: b.vy, r: b.r, hue: b.hue, side: portal.side });
+  const z = bounds.z || 1;   // everything on the wire is in desktop screen pixels
+  post({ type: 'handoff', to: portal.peer, ballId: b.id, seq: b.seq, sx: bounds.x + b.x * z, sy: bounds.y + b.y * z, vx: b.vx * z, vy: b.vy * z, r: b.r * z, hue: b.hue, side: portal.side });
   sendBounds();
 }
 function receiveBall(m) {
@@ -158,7 +176,8 @@ function receiveBall(m) {
   if (![m.sx, m.sy, m.vx, m.vy, m.r].every(Number.isFinite)) return;
   bounds = getWindowBounds();
   // Shared screen space -> my viewport: subtracting MY top-left lines the ball up even if my window sits lower or higher.
-  ball = { id: m.ballId, x: m.sx - bounds.x, y: m.sy - bounds.y, vx: m.vx, vy: m.vy, r: m.r, hue: m.hue, state: 'live', bornAt: performance.now(), trail: [] };
+  const z = bounds.z || 1;
+  ball = { id: m.ballId, x: (m.sx - bounds.x) / z, y: (m.sy - bounds.y) / z, vx: m.vx / z, vy: m.vy / z, r: m.r / z, hue: m.hue, state: 'live', bornAt: performance.now(), trail: [] };
   post({ type: 'ack', to: m.from, ballId: m.ballId, seq: m.seq });
   flashEdge(({ left: 'right', right: 'left', top: 'bottom', bottom: 'top' })[m.side]);
   sendBounds();
@@ -416,11 +435,21 @@ function teardown() {
   closed = true;
   post({ type: 'bye' });
   cancelAnimationFrame(rafId);
+  clearInterval(beatTimer);
   if (channel) channel.close();
 }
 window.addEventListener('beforeunload', teardown);
 window.addEventListener('pagehide', teardown);
 window.addEventListener('resize', resize);
+// bfcache: a page restored from the back/forward cache had its channel closed in teardown, so start fresh
+window.addEventListener('pageshow', (e) => { if (e.persisted) location.reload(); });
+// The heartbeat also runs on a timer, because requestAnimationFrame stops in minimised or hidden windows.
+const beatTimer = setInterval(() => {
+  if (closed) return;
+  bounds = getWindowBounds();
+  sendBounds();
+  lastBeat = performance.now();
+}, HEARTBEAT_MS);
 
 resize();
 refreshHud();
