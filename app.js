@@ -1,0 +1,430 @@
+// PortalTab — a ball that travels between browser windows (BroadcastChannel + requestAnimationFrame, vanilla JS)
+const CHANNEL = 'portaltab-sync';
+const HEARTBEAT_MS = 250;        // how often each window broadcasts its bounds
+const PEER_TIMEOUT_MS = 1500;    // no heartbeat for this long = the window is gone, its edge becomes a wall
+const EDGE_SNAP = 60;            // px: how close two window edges must be to count as touching
+const MIN_OVERLAP = 40;          // px: shared edge length needed for a portal
+const ACK_TIMEOUT_MS = 700;      // a handoff not acknowledged by then comes back
+const MAX_SPEED = 2600;          // px/s
+const GRAVITY = 1400;            // px/s^2 when gravity is on
+
+const myId = (crypto.randomUUID ? crypto.randomUUID() : String(Math.random()).slice(2) + Date.now());
+const shortId = (id) => id.replace(/-/g, '').slice(0, 4).toUpperCase();
+
+const canvas = document.getElementById('stage');
+const ctx = canvas.getContext('2d');
+const $ = (id) => document.getElementById(id);
+document.documentElement.classList.add('js');
+
+// ---------- geometry ----------
+// The viewport's top-left corner in desktop (screen) coordinates.
+function getWindowBounds() {
+  const chromeX = Math.min(Math.max(0, (window.outerWidth - window.innerWidth) / 2), 16);   // side borders, if any
+  const chromeY = window.outerHeight ? Math.max(0, window.outerHeight - window.innerHeight - chromeX) : 0;  // tabs, address bar
+  return { id: myId, x: Math.round(window.screenX + chromeX), y: Math.round(window.screenY + chromeY), width: window.innerWidth, height: window.innerHeight, timestamp: Date.now() };
+}
+let bounds = getWindowBounds();
+let W = window.innerWidth, H = window.innerHeight, dpr = 1;
+function resize() {
+  dpr = Math.min(window.devicePixelRatio || 1, 2);
+  W = window.innerWidth; H = window.innerHeight;
+  canvas.width = Math.round(W * dpr); canvas.height = Math.round(H * dpr);
+  canvas.style.width = W + 'px'; canvas.style.height = H + 'px';
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  if (ball && ball.state === 'live' && !grab) { ball.x = clamp(ball.x, ball.r, W - ball.r); ball.y = clamp(ball.y, ball.r, H - ball.r); }
+}
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+
+// ---------- peers & portals ----------
+const peers = new Map();   // id -> { bounds, hasBall, lastSeen }
+const seenHandoffs = new Set();
+
+// Which of my edges touch another window, and which part of each edge is shared (local px).
+function computePortals() {
+  const me = bounds;
+  const list = [];
+  for (const [pid, peer] of peers) {
+    const p = peer.bounds;
+    const v0 = Math.max(me.y, p.y), v1 = Math.min(me.y + me.height, p.y + p.height);
+    const h0 = Math.max(me.x, p.x), h1 = Math.min(me.x + me.width, p.x + p.width);
+    if (v1 - v0 >= MIN_OVERLAP) {
+      if (Math.abs(p.x - (me.x + me.width)) <= EDGE_SNAP) list.push({ side: 'right', peer: pid, from: v0 - me.y, to: v1 - me.y });
+      else if (Math.abs(p.x + p.width - me.x) <= EDGE_SNAP) list.push({ side: 'left', peer: pid, from: v0 - me.y, to: v1 - me.y });
+    }
+    if (h1 - h0 >= MIN_OVERLAP) {
+      if (Math.abs(p.y - (me.y + me.height)) <= EDGE_SNAP) list.push({ side: 'bottom', peer: pid, from: h0 - me.x, to: h1 - me.x });
+      else if (Math.abs(p.y + p.height - me.y) <= EDGE_SNAP) list.push({ side: 'top', peer: pid, from: h0 - me.x, to: h1 - me.x });
+    }
+  }
+  return list;
+}
+let portals = [];
+function portalAt(side, pos) {
+  return portals.find((p) => p.side === side && pos >= p.from && pos <= p.to) || null;
+}
+
+// ---------- messaging ----------
+const channel = 'BroadcastChannel' in window ? new BroadcastChannel(CHANNEL) : null;
+function post(msg) {
+  if (!channel) return;
+  try { channel.postMessage(Object.assign({ from: myId }, msg)); } catch { /* channel closed during unload */ }
+}
+function sendBounds() { post({ type: 'bounds', bounds, hasBall: !!ball && ball.state === 'live' }); }
+
+if (channel) channel.onmessage = (ev) => {
+  const m = ev.data;
+  if (!m || typeof m !== 'object' || typeof m.type !== 'string' || typeof m.from !== 'string' || m.from === myId) return;
+  if (m.to && m.to !== myId) return;
+  switch (m.type) {
+    case 'hello':
+      touchPeer(m.from, m.bounds, false);
+      sendBounds();
+      break;
+    case 'bounds':
+      touchPeer(m.from, m.bounds, !!m.hasBall);
+      resolveDuplicateBall(m.from, !!m.hasBall);
+      break;
+    case 'bye':
+      dropPeer(m.from, 'closed');
+      break;
+    case 'spawn':
+      if (ball && m.ballId !== ball.id) { ball = null; toast('Ball respawned in window ' + shortId(m.from)); }
+      break;
+    case 'handoff':
+      receiveBall(m);
+      break;
+    case 'ack':
+      if (ball && ball.state === 'leaving' && ball.id === m.ballId && ball.seq === m.seq) ball.acked = true;
+      break;
+  }
+};
+
+function touchPeer(pid, b, hasBall) {
+  if (!b || typeof b.x !== 'number' || typeof b.width !== 'number') return;
+  const isNew = !peers.has(pid);
+  peers.set(pid, { bounds: b, hasBall, lastSeen: performance.now() });
+  if (isNew) { toast('Window ' + shortId(pid) + ' connected'); refreshHud(); }
+}
+function dropPeer(pid, why) {
+  if (!peers.delete(pid)) return;
+  portals = computePortals();
+  toast('Window ' + shortId(pid) + (why === 'closed' ? ' closed' : ' stopped answering') + ': that edge is a wall again');
+  refreshHud();
+  if (!ball) setTimeout(maybeSpawn, 300);
+}
+// Two windows can both spawn a ball if they start at the same moment; the one with the larger id gives way.
+function resolveDuplicateBall(pid, peerHasBall) {
+  if (peerHasBall && ball && ball.state === 'live' && !grab && performance.now() - ball.bornAt > 1000 && pid < myId) {
+    ball = null;
+    refreshHud();
+  }
+}
+
+// ---------- the ball ----------
+let ball = null;         // { id, x, y, vx, vy, r, hue, state: 'live' | 'leaving', seq, acked, sentAt, bornAt, trail }
+let seqCounter = 0;
+let gravity = false;
+const newBallId = () => myId.slice(0, 8) + '-' + Date.now().toString(36);
+
+function spawnBall() {
+  const ang = Math.random() * Math.PI * 2;
+  ball = { id: newBallId(), x: W / 2, y: H / 2, vx: Math.cos(ang) * 520, vy: Math.sin(ang) * 520, r: Math.max(18, Math.min(30, Math.min(W, H) * 0.035)), hue: 12, state: 'live', bornAt: performance.now(), trail: [] };
+  post({ type: 'spawn', ballId: ball.id });
+  sendBounds();
+  refreshHud();
+}
+function maybeSpawn() {
+  if (ball) return;
+  for (const p of peers.values()) if (p.hasBall) return;      // someone else has it
+  const ids = [myId, ...peers.keys()].sort();
+  if (ids[0] === myId || peers.size === 0) spawnBall();       // lowest id spawns, so only one window does
+}
+
+function handoff(portal) {
+  const b = ball;
+  b.state = 'leaving';                       // from this frame on this window never checks edges for this ball again
+  b.seq = ++seqCounter;
+  b.acked = false;
+  b.sentAt = performance.now();
+  b.leavingTo = portal.peer;
+  post({ type: 'handoff', to: portal.peer, ballId: b.id, seq: b.seq, sx: bounds.x + b.x, sy: bounds.y + b.y, vx: b.vx, vy: b.vy, r: b.r, hue: b.hue, side: portal.side });
+  sendBounds();
+}
+function receiveBall(m) {
+  const key = m.ballId + ':' + m.seq;
+  if (seenHandoffs.has(key)) return;           // duplicate message: ignore
+  seenHandoffs.add(key);
+  if (seenHandoffs.size > 200) seenHandoffs.delete(seenHandoffs.values().next().value);
+  if (![m.sx, m.sy, m.vx, m.vy, m.r].every(Number.isFinite)) return;
+  bounds = getWindowBounds();
+  // Shared screen space -> my viewport: subtracting MY top-left lines the ball up even if my window sits lower or higher.
+  ball = { id: m.ballId, x: m.sx - bounds.x, y: m.sy - bounds.y, vx: m.vx, vy: m.vy, r: m.r, hue: m.hue, state: 'live', bornAt: performance.now(), trail: [] };
+  post({ type: 'ack', to: m.from, ballId: m.ballId, seq: m.seq });
+  flashEdge(({ left: 'right', right: 'left', top: 'bottom', bottom: 'top' })[m.side]);
+  sendBounds();
+  refreshHud();
+}
+
+function step(dt) {
+  if (!ball) return;
+  const b = ball;
+  if (grab) return;
+  if (gravity && b.state === 'live') b.vy += GRAVITY * dt;
+  b.x += b.vx * dt;
+  b.y += b.vy * dt;
+  b.trail.push(b.x, b.y);
+  if (b.trail.length > 28) b.trail.splice(0, 2);
+
+  if (b.state === 'leaving') {
+    const gone = b.x + b.r < 0 || b.x - b.r > W || b.y + b.r < 0 || b.y - b.r > H;
+    if (gone && b.acked) { ball = null; refreshHud(); return; }
+    if (!b.acked && performance.now() - b.sentAt > ACK_TIMEOUT_MS) {      // nobody took it: bounce it back
+      b.state = 'live';
+      if (b.x > W - b.r) { b.x = W - b.r; b.vx = -Math.abs(b.vx); }
+      if (b.x < b.r) { b.x = b.r; b.vx = Math.abs(b.vx); }
+      if (b.y > H - b.r) { b.y = H - b.r; b.vy = -Math.abs(b.vy); }
+      if (b.y < b.r) { b.y = b.r; b.vy = Math.abs(b.vy); }
+      toast('The other window did not answer: the ball came back');
+      sendBounds();
+    }
+    return;
+  }
+  const rest = gravity ? 0.86 : 1;
+  // Right / left edges. Portal check uses the ball centre; the ball passes when its centre crosses the edge.
+  if (b.vx > 0 && b.x + b.r > W) {
+    const p = portalAt('right', b.y);
+    if (p) { if (b.x >= W) return handoff(p); }
+    else { b.x = W - b.r; b.vx = -b.vx * rest; }
+  } else if (b.vx < 0 && b.x - b.r < 0) {
+    const p = portalAt('left', b.y);
+    if (p) { if (b.x <= 0) return handoff(p); }
+    else { b.x = b.r; b.vx = -b.vx * rest; }
+  }
+  if (b.vy > 0 && b.y + b.r > H) {
+    const p = portalAt('bottom', b.x);
+    if (p) { if (b.y >= H) return handoff(p); }
+    else { b.y = H - b.r; b.vy = -b.vy * rest; if (gravity && Math.abs(b.vy) < 60) b.vy = 0; }
+  } else if (b.vy < 0 && b.y - b.r < 0) {
+    const p = portalAt('top', b.x);
+    if (p) { if (b.y <= 0) return handoff(p); }
+    else { b.y = b.r; b.vy = -b.vy * rest; }
+  }
+  if (gravity && b.y >= H - b.r - 0.5) b.vx *= Math.pow(0.6, dt);   // rolling friction on the floor
+}
+
+// ---------- click & flick ----------
+let grab = null;   // { pointerId, samples: [{x, y, t}], dx, dy }
+canvas.addEventListener('pointerdown', (e) => {
+  if (!ball || ball.state !== 'live') { toast(ball ? 'The ball is crossing over…' : 'The ball is in another window'); return; }
+  const dx = e.clientX - ball.x, dy = e.clientY - ball.y;
+  if (Math.hypot(dx, dy) > ball.r + 16) { toast('Grab the ball, then flick'); return; }
+  grab = { pointerId: e.pointerId, samples: [{ x: e.clientX, y: e.clientY, t: performance.now() }], dx, dy };
+  ball.vx = ball.vy = 0;
+  ball.trail = [];
+  canvas.setPointerCapture(e.pointerId);
+  canvas.classList.add('grabbing');
+});
+canvas.addEventListener('pointermove', (e) => {
+  if (!grab) {
+    canvas.classList.toggle('can-grab', !!ball && ball.state === 'live' && Math.hypot(e.clientX - ball.x, e.clientY - ball.y) <= ball.r + 16);
+    return;
+  }
+  if (e.pointerId !== grab.pointerId || !ball) return;
+  ball.x = clamp(e.clientX - grab.dx, ball.r, W - ball.r);
+  ball.y = clamp(e.clientY - grab.dy, ball.r, H - ball.r);
+  const t = performance.now();
+  grab.samples.push({ x: ball.x, y: ball.y, t });
+  while (grab.samples.length > 2 && t - grab.samples[0].t > 90) grab.samples.shift();
+});
+function release(e) {
+  if (!grab || (e && e.pointerId !== grab.pointerId)) return;
+  const s = grab.samples;
+  grab = null;
+  canvas.classList.remove('grabbing');
+  if (!ball) return;
+  const a = s[0], z = s[s.length - 1];
+  const dt = Math.max((z.t - a.t) / 1000, 1 / 120);
+  let vx = (z.x - a.x) / dt, vy = (z.y - a.y) / dt;
+  const sp = Math.hypot(vx, vy);
+  if (sp > MAX_SPEED) { vx *= MAX_SPEED / sp; vy *= MAX_SPEED / sp; }
+  if (performance.now() - z.t > 120) { vx = 0; vy = 0; }      // held still before letting go: just drop it
+  ball.vx = vx; ball.vy = vy;
+}
+canvas.addEventListener('pointerup', release);
+canvas.addEventListener('pointercancel', release);
+canvas.addEventListener('lostpointercapture', release);
+
+// keyboard: arrows push the ball, R respawns, G toggles gravity
+window.addEventListener('keydown', (e) => {
+  if (e.target && e.target.tagName === 'BUTTON' && (e.key === ' ' || e.key === 'Enter')) return;
+  const push = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] }[e.key];
+  if (push && ball && ball.state === 'live') { e.preventDefault(); ball.vx += push[0] * 260; ball.vy += push[1] * 260; }
+  else if (e.key === 'r' || e.key === 'R') spawnBall();
+  else if (e.key === 'g' || e.key === 'G') toggleGravity();
+});
+
+// ---------- drawing ----------
+const flashes = { left: 0, right: 0, top: 0, bottom: 0 };
+function flashEdge(side) { if (side) flashes[side] = performance.now(); }
+
+function drawEdge(side, from, to, active, t) {
+  ctx.save();
+  ctx.lineCap = 'round';
+  const line = (w, style, blur) => {
+    ctx.beginPath();
+    if (side === 'left') { ctx.moveTo(2, from); ctx.lineTo(2, to); }
+    if (side === 'right') { ctx.moveTo(W - 2, from); ctx.lineTo(W - 2, to); }
+    if (side === 'top') { ctx.moveTo(from, 2); ctx.lineTo(to, 2); }
+    if (side === 'bottom') { ctx.moveTo(from, H - 2); ctx.lineTo(to, H - 2); }
+    ctx.lineWidth = w; ctx.strokeStyle = style; ctx.shadowBlur = blur; ctx.shadowColor = style;
+    ctx.stroke();
+  };
+  if (active) {
+    const pulse = 0.6 + 0.4 * Math.sin(t / 260);
+    const fl = Math.max(0, 1 - (t - flashes[side]) / 700);
+    line(10 + 6 * fl, 'rgba(51, 195, 255,' + (0.25 + 0.2 * pulse + 0.4 * fl) + ')', 28 + 20 * fl);
+    line(4, 'rgba(51, 195, 255, .95)', 12);
+  } else {
+    line(4, 'rgba(22, 22, 26, .14)', 0);
+  }
+  ctx.restore();
+}
+
+function draw(t) {
+  ctx.clearRect(0, 0, W, H);
+  // dotted floor grid
+  ctx.fillStyle = 'rgba(22, 22, 26, .07)';
+  for (let x = 24; x < W; x += 32) for (let y = 24; y < H; y += 32) ctx.fillRect(x, y, 2, 2);
+
+  // walls everywhere, glow where an edge is shared with another window
+  ['left', 'right', 'top', 'bottom'].forEach((side) => {
+    const len = side === 'left' || side === 'right' ? H : W;
+    const segs = portals.filter((p) => p.side === side).map((p) => [clamp(p.from, 0, len), clamp(p.to, 0, len)]).sort((a, b) => a[0] - b[0]);
+    let pos = 0;
+    for (const [a, b] of segs) { if (a > pos) drawEdge(side, pos, a, false, t); drawEdge(side, a, b, true, t); pos = Math.max(pos, b); }
+    if (pos < len) drawEdge(side, pos, len, false, t);
+  });
+
+  if (!ball) {
+    let holder = null;
+    for (const [pid, p] of peers) if (p.hasBall) holder = pid;
+    ctx.fillStyle = 'rgba(22, 22, 26, .35)';
+    ctx.font = '600 15px ui-sans-serif, system-ui, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText(holder ? 'The ball is in window ' + shortId(holder) : 'No ball here', W / 2, H / 2);
+    return;
+  }
+  const b = ball;
+  // trail
+  for (let i = 0; i < b.trail.length; i += 2) {
+    const k = i / b.trail.length;
+    ctx.beginPath();
+    ctx.arc(b.trail[i], b.trail[i + 1], b.r * (0.25 + 0.6 * k), 0, Math.PI * 2);
+    ctx.fillStyle = 'hsla(' + b.hue + ', 95%, 62%,' + (0.05 + 0.18 * k) + ')';
+    ctx.fill();
+  }
+  // shadow + ball
+  ctx.save();
+  ctx.shadowColor = 'rgba(255, 90, 60, .45)';
+  ctx.shadowBlur = 24;
+  ctx.shadowOffsetY = 6;
+  const g = ctx.createRadialGradient(b.x - b.r * 0.35, b.y - b.r * 0.4, b.r * 0.1, b.x, b.y, b.r);
+  g.addColorStop(0, 'hsl(' + (b.hue + 20) + ', 100%, 78%)');
+  g.addColorStop(1, 'hsl(' + b.hue + ', 90%, 55%)');
+  ctx.beginPath();
+  ctx.arc(b.x, b.y, b.r, 0, Math.PI * 2);
+  ctx.fillStyle = g;
+  ctx.fill();
+  ctx.restore();
+  if (grab) {
+    ctx.beginPath();
+    ctx.arc(b.x, b.y, b.r + 8, 0, Math.PI * 2);
+    ctx.strokeStyle = 'rgba(22, 22, 26, .25)';
+    ctx.lineWidth = 2;
+    ctx.stroke();
+  }
+}
+
+// ---------- HUD ----------
+const toastEl = $('toast');
+let toastTimer = 0;
+function toast(text) {
+  toastEl.textContent = text;
+  toastEl.classList.add('show');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => toastEl.classList.remove('show'), 2200);
+}
+let lastHudKey = '';
+function refreshHud() {
+  const n = peers.size;
+  const key = n + '|' + portals.map((p) => p.side + p.peer + Math.round(p.from) + Math.round(p.to)).join(',') + '|' + (ball ? ball.state : 'none') + gravity;
+  if (key === lastHudKey) return;
+  lastHudKey = key;
+  $('wid').textContent = 'Window ' + shortId(myId);
+  const conn = $('conn');
+  conn.dataset.state = n ? 'on' : 'search';
+  $('connText').textContent = n ? 'Connected to ' + n + ' window' + (n > 1 ? 's' : '') : (channel ? 'Looking for another window…' : 'BroadcastChannel is not supported here');
+  const sides = { left: 'Left', right: 'Right', top: 'Top', bottom: 'Bottom' };
+  $('edges').textContent = portals.length
+    ? 'Portals: ' + portals.map((p) => sides[p.side] + ' edge → ' + shortId(p.peer)).join(' · ')
+    : n ? 'Connected, but not touching: put the windows edge to edge.' : 'Portals: none yet. Open a second window and put it next to this one.';
+  $('edges').dataset.on = portals.length ? '1' : '';
+  $('gravBtn').textContent = 'Gravity: ' + (gravity ? 'on' : 'off');
+  $('gravBtn').setAttribute('aria-pressed', String(gravity));
+}
+
+$('spawnBtn').addEventListener('click', () => { spawnBall(); toast('New ball in this window'); });
+$('gravBtn').addEventListener('click', toggleGravity);
+function toggleGravity() { gravity = !gravity; refreshHud(); }
+$('openBtn').addEventListener('click', () => {
+  const w = window.outerWidth || 800, h = window.outerHeight || 600;
+  const left = Math.round(window.screenX + w), top = Math.round(window.screenY);
+  const win = window.open(location.href, 'portaltab-' + Date.now(), 'popup=yes,width=' + w + ',height=' + h + ',left=' + left + ',top=' + top);
+  toast(win ? 'Opened a window to the right. Drag it so the edges touch.' : 'Popup blocked: open this URL in a new window instead.');
+});
+$('helpBtn').addEventListener('click', () => {
+  const help = $('help');
+  help.hidden = !help.hidden;
+  $('helpBtn').setAttribute('aria-expanded', String(!help.hidden));
+});
+
+// ---------- main loop ----------
+let last = performance.now();
+let lastBeat = 0;
+let rafId = 0;
+function frame(t) {
+  const dt = Math.min((t - last) / 1000, 1 / 30);   // delta time, capped so a background tab does not teleport the ball
+  last = t;
+  const nb = getWindowBounds();
+  const moved = nb.x !== bounds.x || nb.y !== bounds.y || nb.width !== bounds.width || nb.height !== bounds.height;
+  bounds = nb;
+  if (moved || t - lastBeat > HEARTBEAT_MS) { sendBounds(); lastBeat = t; }
+  for (const [pid, p] of peers) if (t - p.lastSeen > PEER_TIMEOUT_MS) dropPeer(pid, 'timeout');
+  portals = computePortals();
+  // fixed sub-steps keep fast balls from tunnelling through the edge checks
+  const steps = Math.max(1, Math.ceil((ball ? Math.hypot(ball.vx, ball.vy) : 0) * dt / 12));
+  for (let i = 0; i < steps && ball; i++) step(dt / steps);
+  draw(t);
+  refreshHud();
+  rafId = requestAnimationFrame(frame);
+}
+
+// ---------- start & teardown ----------
+let closed = false;
+function teardown() {
+  if (closed) return;
+  closed = true;
+  post({ type: 'bye' });
+  cancelAnimationFrame(rafId);
+  if (channel) channel.close();
+}
+window.addEventListener('beforeunload', teardown);
+window.addEventListener('pagehide', teardown);
+window.addEventListener('resize', resize);
+
+resize();
+refreshHud();
+post({ type: 'hello', bounds });
+setTimeout(maybeSpawn, 700);
+rafId = requestAnimationFrame(frame);
+window.PortalTab = { get ball() { return ball; }, get peers() { return peers; }, get portals() { return portals; }, id: myId, getWindowBounds };
