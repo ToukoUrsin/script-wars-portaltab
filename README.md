@@ -2,6 +2,10 @@
 
 **Live:** https://toukoursin.github.io/script-wars-portaltab/
 
+![Two windows side by side (the right one 40 px lower): the ball crosses the glowing edge and keeps its height and speed.](docs/demo.gif)
+
+*Two windows side by side (the right one 40 px lower): the ball crosses the glowing edge and keeps its height and speed. (recorded from the live site.)*
+
 Open the page in two browser windows, put them side by side, and flick the ball: it rolls through the shared edge into the other window, keeping its height, speed and angle. The shared edge glows; close one window and within 1.5 s that edge is a solid wall again.
 
 Script Wars 2026, Task 03 (Moderate, 2 checkpoints). Vanilla HTML, CSS and JavaScript: `BroadcastChannel`, `requestAnimationFrame`, window geometry APIs, `crypto.randomUUID()`, a canvas. No physics engine, no libraries.
