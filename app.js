@@ -55,6 +55,7 @@ const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
 // ---------- peers & portals ----------
 const peers = new Map();   // id -> { bounds, hasBall, lastSeen }
 const seenHandoffs = new Set();
+const cancelled = new Set();
 
 // Which of my edges touch another window, and which part of each edge is shared (in my local CSS px).
 // Touching is decided on the window FRAMES (outer edges), so stacked windows count as touching even though
@@ -115,6 +116,13 @@ if (channel) channel.onmessage = (ev) => {
     case 'handoff':
       receiveBall(m);
       break;
+    case 'cancel':
+      cancelled.add(m.ballId + ':' + m.seq);
+      if (ball && ball.id === m.ballId && ball.handoffSeq === m.seq) { ball = null; refreshHud(); }
+      break;
+    case 'gravity':
+      if (typeof m.on === 'boolean' && m.on !== gravity) { gravity = m.on; refreshHud(); }
+      break;
     case 'ack':
       if (ball && ball.state === 'leaving' && ball.id === m.ballId && ball.seq === m.seq) ball.acked = true;
       break;
@@ -130,6 +138,7 @@ function touchPeer(pid, b, hasBall) {
 function dropPeer(pid, why) {
   if (!peers.delete(pid)) return;
   portals = computePortals();
+  if (ball && ball.state === 'leaving' && ball.leavingTo === pid) takeBack('The other window closed while the ball was crossing: it came back');
   toast('Window ' + shortId(pid) + (why === 'closed' ? ' closed' : ' stopped answering') + ': that edge is a wall again');
   refreshHud();
   if (!ball) setTimeout(maybeSpawn, 300);
@@ -170,10 +179,28 @@ function handoff(portal) {
   b.sentAt = performance.now();
   b.leavingTo = portal.peer;
   const z = bounds.z || 1;   // everything on the wire is in desktop screen pixels
-  post({ type: 'handoff', to: portal.peer, ballId: b.id, seq: b.seq, sx: bounds.x + b.x * z, sy: bounds.y + b.y * z, vx: b.vx * z, vy: b.vy * z, r: b.r * z, hue: b.hue, side: portal.side });
+  post({ type: 'handoff', to: portal.peer, sentAt: Date.now(), gravity, ballId: b.id, seq: b.seq, sx: bounds.x + b.x * z, sy: bounds.y + b.y * z, vx: b.vx * z, vy: b.vy * z, r: b.r * z, hue: b.hue, side: portal.side });
   sendBounds();
 }
+// The handoff failed (no ack in time, or the receiver closed): this window owns the ball again.
+// A 'cancel' tells the receiver to drop any late copy, so there is never a second ball.
+function takeBack(msg) {
+  const b = ball;
+  if (!b || b.state !== 'leaving') return;
+  post({ type: 'cancel', ballId: b.id, seq: b.seq });
+  b.state = 'live';
+  b.id = newBallId();
+  if (b.x > W - b.r) { b.x = W - b.r; b.vx = -Math.abs(b.vx); }
+  if (b.x < b.r) { b.x = b.r; b.vx = Math.abs(b.vx); }
+  if (b.y > H - b.r) { b.y = H - b.r; b.vy = -Math.abs(b.vy); }
+  if (b.y < b.r) { b.y = b.r; b.vy = Math.abs(b.vy); }
+  toast(msg);
+  sendBounds();
+  refreshHud();
+}
 function receiveBall(m) {
+  if (typeof m.sentAt === 'number' && Date.now() - m.sentAt > ACK_TIMEOUT_MS - 100) return;   // too late: the sender has taken it back
+  if (cancelled.has(m.ballId + ':' + m.seq)) return;
   const key = m.ballId + ':' + m.seq;
   if (seenHandoffs.has(key)) return;           // duplicate message: ignore
   seenHandoffs.add(key);
@@ -182,7 +209,8 @@ function receiveBall(m) {
   bounds = getWindowBounds();
   // Shared screen space -> my viewport: subtracting MY top-left lines the ball up even if my window sits lower or higher.
   const z = bounds.z || 1;
-  ball = { id: m.ballId, x: (m.sx - bounds.x) / z, y: (m.sy - bounds.y) / z, vx: m.vx / z, vy: m.vy / z, r: m.r / z, hue: m.hue, state: 'live', bornAt: performance.now(), trail: [] };
+  ball = { id: m.ballId, handoffSeq: m.seq, x: (m.sx - bounds.x) / z, y: (m.sy - bounds.y) / z, vx: m.vx / z, vy: m.vy / z, r: m.r / z, hue: m.hue, state: 'live', bornAt: performance.now(), trail: [] };
+  if (typeof m.gravity === 'boolean') gravity = m.gravity;
   post({ type: 'ack', to: m.from, ballId: m.ballId, seq: m.seq });
   flashEdge(({ left: 'right', right: 'left', top: 'bottom', bottom: 'top' })[m.side]);
   sendBounds();
@@ -202,15 +230,7 @@ function step(dt) {
   if (b.state === 'leaving') {
     const gone = b.x + b.r < 0 || b.x - b.r > W || b.y + b.r < 0 || b.y - b.r > H;
     if (gone && b.acked) { ball = null; refreshHud(); return; }
-    if (!b.acked && performance.now() - b.sentAt > ACK_TIMEOUT_MS) {      // nobody took it: bounce it back
-      b.state = 'live';
-      if (b.x > W - b.r) { b.x = W - b.r; b.vx = -Math.abs(b.vx); }
-      if (b.x < b.r) { b.x = b.r; b.vx = Math.abs(b.vx); }
-      if (b.y > H - b.r) { b.y = H - b.r; b.vy = -Math.abs(b.vy); }
-      if (b.y < b.r) { b.y = b.r; b.vy = Math.abs(b.vy); }
-      toast('The other window did not answer: the ball came back');
-      sendBounds();
-    }
+    if (!b.acked && performance.now() - b.sentAt > ACK_TIMEOUT_MS) takeBack('The other window did not answer: the ball came back');
     return;
   }
   const rest = gravity ? 0.86 : 1;
@@ -399,7 +419,7 @@ function refreshHud() {
 
 $('spawnBtn').addEventListener('click', () => { spawnBall(); toast('New ball in this window'); });
 $('gravBtn').addEventListener('click', toggleGravity);
-function toggleGravity() { gravity = !gravity; refreshHud(); }
+function toggleGravity() { gravity = !gravity; post({ type: 'gravity', on: gravity }); refreshHud(); }
 $('openBtn').addEventListener('click', () => {
   const w = window.outerWidth || 800, h = window.outerHeight || 600;
   const left = Math.round(window.screenX + w), top = Math.round(window.screenY);
@@ -422,8 +442,7 @@ function frame(t) {
   const nb = getWindowBounds();
   const moved = nb.x !== bounds.x || nb.y !== bounds.y || nb.width !== bounds.width || nb.height !== bounds.height;
   bounds = nb;
-  if (moved || t - lastBeat > HEARTBEAT_MS) { sendBounds(); lastBeat = t; }
-  for (const [pid, p] of peers) if (t - p.lastSeen > PEER_TIMEOUT_MS) dropPeer(pid, 'timeout');
+  if (moved) { sendBounds(); lastBeat = t; }          // regular heartbeats come from the timer below
   portals = computePortals();
   // fixed sub-steps keep fast balls from tunnelling through the edge checks
   const steps = Math.max(1, Math.ceil((ball ? Math.hypot(ball.vx, ball.vy) : 0) * dt / 12));
@@ -449,11 +468,19 @@ window.addEventListener('resize', resize);
 // bfcache: a page restored from the back/forward cache had its channel closed in teardown, so start fresh
 window.addEventListener('pageshow', (e) => { if (e.persisted) location.reload(); });
 // The heartbeat also runs on a timer, because requestAnimationFrame stops in minimised or hidden windows.
+let noBallSince = 0;
 const beatTimer = setInterval(() => {
   if (closed) return;
   bounds = getWindowBounds();
   sendBounds();
   lastBeat = performance.now();
+  const now = performance.now();
+  for (const [pid, p] of peers) if (now - p.lastSeen > PEER_TIMEOUT_MS) dropPeer(pid, 'timeout');
+  // Safety net: if no window has had the ball for 1.5 s (it was lost with a closed window), respawn it once.
+  const someoneHasIt = !!ball || [...peers.values()].some((p) => p.hasBall);
+  if (someoneHasIt) noBallSince = 0;
+  else if (!noBallSince) noBallSince = now;
+  else if (now - noBallSince > PEER_TIMEOUT_MS) { noBallSince = 0; maybeSpawn(); }
 }, HEARTBEAT_MS);
 
 resize();

@@ -17,7 +17,7 @@ Script Wars 2026, Task 03 (Moderate, 2 checkpoints). Vanilla HTML, CSS and JavaS
 2. Move or snap the two windows so they sit side by side (left/right) with their edges touching. Stacking them top/bottom works too.
 3. Both HUDs show **Connected to 1 window**, and the touching edges light up blue: that is the portal. Only the part of the edge the two windows share is a portal; the rest stays a wall.
 4. Grab the ball with the mouse (or a finger) and let go while moving to flick it. Aim at the blue edge.
-5. **Reset / spawn ball** puts a fresh ball in this window (any other ball disappears, so there is only ever one). **Gravity** toggles gravity. Keyboard: arrow keys push the ball, **R** respawns, **G** toggles gravity.
+5. **Reset / spawn ball** puts a fresh ball in this window (any other ball disappears, so there is only ever one). **Gravity** toggles gravity in every connected window at once (it also travels with the ball). Keyboard: arrow keys push the ball, **R** respawns, **G** toggles gravity.
 
 Both windows must be visible (not minimised) so the browser keeps animating them.
 
@@ -31,9 +31,10 @@ Both windows must be visible (not minimised) so the browser keeps animating them
 - [x] Local viewport ↔ shared desktop coordinates with window chrome offsets (`getWindowBounds`).
 - [x] Seamless left/right handoff keeping vertical position (corrected for windows at different heights), velocity and angle; the ball is drawn partly in both windows while it crosses.
 - [x] Active portal edges glow (only the shared segment), with a flash when the ball arrives.
-- [x] Heartbeat on a timer (not only in the animation loop, which browsers pause in hidden windows): a window that stops broadcasting for 1.5 s is dropped and its edge reverts to a wall (measured 1.3–1.5 s in the tests with heartbeats cut and no goodbye message); a normal close sends `bye` and the edge reverts at once (0.1 s).
+- [x] Heartbeat on a timer (not in the animation loop, which browsers pause in hidden windows), and peers are expired on the same timer: a window that stops broadcasting for 1.5 s is dropped and its edge reverts to a wall (measured 1.3–1.5 s in the tests with heartbeats cut and no goodbye message); a normal close sends `bye` and the edge reverts at once (0.1 s).
 - [x] **Reset / Spawn Ball** button.
 - [x] Optional: vertical (top/bottom) handoff and 3+ windows (every peer is checked against all four edges; tested with a window stacked under another).
+- [x] `index.html` and `style.css` pass the W3C Nu validator with 0 errors and 0 warnings (checked 19.12.2026).
 - [x] Zero console errors and clean teardown on `beforeunload` / `pagehide`: `bye` message, `cancelAnimationFrame`, `clearInterval`, `channel.close()`; a page restored from the back/forward cache reloads itself.
 - [x] This README: setup, screenshots, live deploy.
 
@@ -43,19 +44,19 @@ Tested with Playwright on pages sharing one browser context, with their screen p
 
 ## How it works
 - **Coordinates** ([app.js](app.js#L31)): everything shared between windows is in desktop screen pixels. The viewport's top-left is `x = screenX + side border`, `y = screenY + (outerHeight − innerHeight·z − border)`, where `z` is the page zoom: `outerWidth / innerWidth` snapped to the browser's zoom steps (window borders alone keep it at 1). A ball at local `(bx, by)` is at desktop `(x + bx·z, y + by·z)`; velocities and radius are scaled by `z` the same way, so two windows at different zoom levels still line up.
-- **Portals** ([app.js](app.js#L62)): two windows touch when their window **frames** (screenX/screenY/outerWidth/outerHeight) are within 60 px edge to edge, so a window stacked below another counts even though its tab strip sits between the two pages. The portal is the part of that edge where the two **viewports** overlap by at least 40 px; the rest stays a wall.
+- **Portals** ([app.js](app.js#L63)): two windows touch when their window **frames** (screenX/screenY/outerWidth/outerHeight) are within 60 px edge to edge, so a window stacked below another counts even though its tab strip sits between the two pages. The portal is the part of that edge where the two **viewports** overlap by at least 40 px; the rest stays a wall.
 - **One ball, one owner**: only the window that owns the ball runs its physics. On load a window waits 700 ms; if no peer reports `hasBall`, the lowest id spawns it. If two windows ever both own one, the larger id drops its copy.
 
 ## README questions
 
 ### Q1. What exactly is sent over BroadcastChannel when the ball crosses? If Window B sits lower than Window A, where is y adjusted?
-`handoff` ([app.js](app.js#L165)) posts one message:
+`handoff` ([app.js](app.js#L174)) posts one message:
 ```js
 { type: 'handoff', from: myId, to: portal.peer, ballId, seq,
   sx: bounds.x + b.x * z, sy: bounds.y + b.y * z,   // ball centre in DESKTOP pixels (z = page zoom)
   vx: b.vx * z, vy: b.vy * z, r: b.r * z, hue, side }  // desktop px/s, radius, colour, which edge
 ```
-The receiver converts back to its own viewport in `receiveBall` ([app.js](app.js#L176)):
+The receiver converts back to its own viewport in `receiveBall` ([app.js](app.js#L201)):
 ```js
 bounds = getWindowBounds();
 const z = bounds.z;
@@ -64,11 +65,12 @@ ball = { x: (m.sx - bounds.x) / z, y: (m.sy - bounds.y) / z, vx: m.vx / z, vy: m
 If B's viewport top is 50 px lower on the desktop, `bounds.y` is 50 larger, so the local y comes out 50 px smaller and the ball lines up on screen with where it left A. In the test, a ball leaving A at y = 300 arrived in B at y = 250 with `vx = 700, vy = 0` unchanged, and on the way back left B at y ≈ 256 and arrived in A at y ≈ 306.
 
 ### Q2. The exact frame the ball hits the portal edge. How do you avoid sending several handoffs and spawning duplicate balls?
-In `step` ([app.js](app.js#L219)), when the ball moves right (`vx > 0`) and its edge passes `W`, the code looks up a portal at the ball's centre y. No portal: it bounces. Portal: it keeps going, and on the frame its **centre** reaches `x >= W` it calls `handoff`. On that same frame `handoff` sets `ball.state = 'leaving'` before posting, and `step` returns early for any `leaving` ball, so no edge check (and so no second message) can run for it again. The leaving ball keeps sliding out of A, so for a moment it is drawn in both windows, which is the seamless part. It is deleted once it is fully outside **and** B has acknowledged it.
+In `step` ([app.js](app.js#L239)), when the ball moves right (`vx > 0`) and its edge passes `W`, the code looks up a portal at the ball's centre y. No portal: it bounces. Portal: it keeps going, and on the frame its **centre** reaches `x >= W` it calls `handoff`. On that same frame `handoff` sets `ball.state = 'leaving'` before posting, and `step` returns early for any `leaving` ball, so no edge check (and so no second message) can run for it again. The leaving ball keeps sliding out of A, so for a moment it is drawn in both windows, which is the seamless part. It is deleted once it is fully outside **and** B has acknowledged it.
 
 Duplicates are also stopped on the receiving side and when things go wrong:
 - Every handoff carries `ballId + seq`; `receiveBall` keeps a `seenHandoffs` set and ignores a key it has seen.
-- The receiver answers `ack`; if no ack arrives in 700 ms (the other window closed mid-flight) A takes the ball back and bounces it, so the ball is never lost.
+- The receiver answers `ack`. If no ack arrives in 700 ms, or the receiving window closes while the ball is still sliding out, A takes the ball back (`takeBack`) and sends `cancel` for that `ballId + seq`; the receiver drops a copy it took late, and ignores a handoff older than 600 ms (each one carries `sentAt`). A window that was frozen and wakes up later therefore cannot create a second ball.
+- Safety net: if no window has had the ball for 1.5 s (for example the window holding it was closed), the lowest-id window spawns a new one. Tested: the window holding the ball closed and the ball was back in the other window within 0.3 s.
 - The receiver only bounces a ball off a wall when it moves *towards* that wall, so a ball entering through the left edge (moving right) is not pushed back, and it cannot be handed straight back.
 - `spawn` messages remove any other ball, so Reset never leaves two balls.
 
